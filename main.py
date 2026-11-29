@@ -457,6 +457,8 @@ PROVIDER_TASK_MAX_TOKENS = {  # valeurs propres à un fournisseur ; sinon TASK_M
 }
 TASK_TEMPERATURE = {"triage": 0.0, "reply": 0.8, "post": 0.8, "challenge": 0.0}
 TASK_TIMEOUT = 30
+POST_TIMEOUT = env_int("POST_TIMEOUT", 60)   # posts : plus longs à écrire, la réflexion des modèles prend du temps
+TASK_TIMEOUTS = {"post": POST_TIMEOUT}
 # Cooldowns isolés par fournisseur (429, réseau, 5xx) ou par modèle (réponse vide, brouillon rejeté).
 # Pause maximale après un échec ordinaire (429 sans Retry-After, erreur réseau ou 5xx, 404/400/422, réponse vide ou
 # rejetée), par fournisseur. Un Retry-After ou un quota du jour reste respecté tel quel ; une clé refusée (401/403) aussi.
@@ -2956,6 +2958,7 @@ def run_route(route, task, system, user, accept=None, prose=False, fix=None):
                 messages=messages,
                 max_tokens=PROVIDER_TASK_MAX_TOKENS.get((provider, task), TASK_MAX_TOKENS[task]),
                 temperature=TASK_TEMPERATURE[task],
+                timeout=TASK_TIMEOUTS.get(task, TASK_TIMEOUT),
             )
             choice = response.choices[0]
             text = choice.message.content or ""
