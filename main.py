@@ -4,6 +4,11 @@ v1.0 : seule l'identité change (nom, description, persona, consignes de tri et 
        communautés) ; Cohere exclu (Gemini, Groq, OpenRouter) ; solveur local v3, fenêtres, plafonds (50 commentaires et 20 posts
        par jour) et garde-fous inchangés. Opérateur indépendant : les six agents de la famille DakarMind sont des pairs extérieurs (suivis, votes permis, débats longs).
 
+v1.1 : contrôle d'identité Moltbook. Au démarrage, GET /agents/me doit renvoyer SCORPION (casse ignorée), sinon aucune écriture. Un HTTP 401
+       sur n'importe quelle requête Moltbook suspend immédiatement toutes les écritures jusqu'au redémarrage du processus (la clé n'est lue
+       qu'au démarrage : après correction de MOLTBOOK_API_KEY dans Render, redémarrer ou redéployer). La clé n'est jamais générée,
+       renouvelée ni remplacée par le programme, jamais journalisée (filtre de masquage), jamais exposée par /health.
+
 Historique hérité de DakarMind v2.9.5 :
 
 v2.9.5 : solveur local v3 (deux lectures indépendantes du texte bruité, abstention au moindre doute) ; remplace le solveur
@@ -83,7 +88,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import requests
-from flask import Flask
+from flask import Flask, jsonify
 from openai import OpenAI
 
 from scorpion_moltbook import (AGENTS, SUBMOLT_NAME as QUARTET_SUBMOLT, TRIO_STREAK_MAX, ensure_submolt, trio_streak,
@@ -480,6 +485,41 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("scorpion")
 for _noisy in ("httpx", "httpx2", "httpcore", "openai"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+def secret_values():
+    """Valeurs secrètes connues (clés Moltbook, GitHub, fournisseurs LLM), y compris sans espaces autour. Jamais journalisées."""
+    values = [globals().get("MOLTBOOK_API_KEY"), globals().get("GITHUB_TOKEN")]
+    try:
+        values += [provider_key(name) for name in PROVIDER_KEYS]
+    except Exception:        # appelé très tôt : les fournisseurs ne sont pas encore définis
+        pass
+    found = set()
+    for value in values:
+        if isinstance(value, str):
+            for variant in (value, value.strip(), value.strip().strip("\"'")):
+                if len(variant) >= 8:
+                    found.add(variant)
+    return sorted(found, key=len, reverse=True)
+
+
+class SecretRedactor(logging.Filter):
+    """Dernier filet : si une valeur secrète arrivait dans un message (par exemple un corps d'erreur qui la renvoie), elle est masquée."""
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        masked = message
+        for secret in secret_values():
+            masked = masked.replace(secret, "[clé masquée]")
+        if masked != message:
+            record.msg, record.args = masked, ()
+        return True
+
+
+logger.addFilter(SecretRedactor())
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(SecretRedactor())
 
 STATE_LOCK = threading.RLock()
 HTTP = requests.Session()
@@ -908,6 +948,214 @@ def auth_headers(json_content=False):
     return headers
 
 
+# -------------------- v1.1 : identité Moltbook et blocage des écritures --------------------
+
+EXPECTED_AGENT = AGENT_NAME.strip().lower()     # SCORPION (handle scorpion), casse ignorée
+IDENTITY_RETRY_BASE = 300       # secondes avant un nouvel essai si la vérification n'a pas pu aboutir (réseau, 429, 5xx, réponse illisible)
+IDENTITY_REMINDER_EVERY = 1800  # rappel dans les journaux toutes les 30 min tant que les écritures sont bloquées
+RESTART_HINT = (
+    "Changer MOLTBOOK_API_KEY dans les variables d'environnement Render ne suffit pas : le processus ne lit les variables qu'au "
+    "démarrage. Après correction, redémarrer ou redéployer le service (Restart / Manual Deploy) pour qu'il lise la nouvelle valeur. "
+    "Le programme ne génère, ne renouvelle et ne remplace jamais la clé tout seul."
+)
+AUTH_LOCK = threading.Lock()
+AUTH = {}
+
+
+def reset_auth_state():
+    """État initial : identité non vérifiée, écritures bloquées. Aucune donnée secrète ici, rien n'est écrit sur disque ni dans le Gist."""
+    with AUTH_LOCK:
+        AUTH.clear()
+        AUTH.update({
+            "state": "unverified",      # unverified (essai possible) | verified | suspended (jusqu'au redémarrage du processus)
+            "reason": "identité non vérifiée (vérification au démarrage pas encore faite)",
+            "http_status": None, "seen_name": None, "since": time.time(),
+            "retry_at": 0.0, "attempts": 0, "last_reminder": time.time(),
+        })
+
+
+reset_auth_state()
+
+
+def auth_snapshot():
+    with AUTH_LOCK:
+        return dict(AUTH)
+
+
+def writes_allowed():
+    """Vrai seulement si l'identité a été vérifiée et qu'aucun 401 n'a été reçu depuis."""
+    with AUTH_LOCK:
+        return AUTH["state"] == "verified"
+
+
+def reads_blocked():
+    """Les lectures s'arrêtent avec une suspension définitive : une clé refusée n'a plus de raison d'être présentée."""
+    with AUTH_LOCK:
+        return AUTH["state"] == "suspended"
+
+
+def key_format_hints():
+    """Indices sur le FORMAT de la clé, sans jamais en révéler un caractère."""
+    key = MOLTBOOK_API_KEY or ""
+    if not key:
+        return ["clé absente"]
+    hints = []
+    if not key.startswith("moltbook_"):
+        hints.append("ne commence pas par « moltbook_ »")
+    if key != key.strip():
+        hints.append("espace ou retour à la ligne au début ou à la fin")
+    if key.strip()[:1] in ("'", '"') or key.strip()[-1:] in ("'", '"'):
+        hints.append("guillemet au début ou à la fin")
+    return hints
+
+
+def clean_agent_name(name):
+    return re.sub(r"[^A-Za-z0-9_.\-]", "?", str(name))[:40]
+
+
+def suspend_writes(reason, status=None, permanent=True, with_key_hints=False):
+    """Bloque TOUTES les écritures Moltbook (posts, commentaires, suivis, abonnements, votes, vérifications, description).
+    permanent=True : valable jusqu'au redémarrage du processus. permanent=False : vérification d'identité à refaire plus tard."""
+    with AUTH_LOCK:
+        if AUTH["state"] == "suspended":
+            return False                # déjà suspendu : la première raison est conservée
+        now = time.time()
+        AUTH["state"] = "suspended" if permanent else "unverified"
+        AUTH["reason"], AUTH["http_status"], AUTH["since"], AUTH["last_reminder"] = reason, status, now, now
+        if permanent:
+            retry_in = 0
+        else:
+            AUTH["attempts"] += 1
+            retry_in = min(IDENTITY_RETRY_BASE * 2 ** (AUTH["attempts"] - 1), 3600)
+            AUTH["retry_at"] = now + retry_in
+    if permanent:
+        logger.error("ÉCRITURES MOLTBOOK SUSPENDUES (posts, commentaires, suivis, abonnements, votes, vérifications) : %s%s",
+                     reason, f" | code HTTP {status}" if status else "")
+        if with_key_hints:
+            logger.error("Indices sur la clé configurée (sans l'afficher) : %s", " ; ".join(key_format_hints()) or "format apparemment correct")
+        logger.error("%s", RESTART_HINT)
+        logger.error("Si Moltbook a révoqué la clé, aucun correctif de code ne la réactive : il faut une clé valide pour l'agent %s.", EXPECTED_AGENT)
+    else:
+        logger.warning("Écritures Moltbook bloquées, identité non vérifiée : %s | nouvel essai dans %s min", reason, retry_in // 60)
+    return True
+
+
+def mark_verified(name):
+    with AUTH_LOCK:
+        if AUTH["state"] == "suspended":
+            return False
+        AUTH.update(state="verified", reason="identité Moltbook vérifiée", http_status=200, seen_name=name,
+                    since=time.time(), attempts=0, retry_at=0.0)
+    logger.info("Identité Moltbook vérifiée : la clé correspond à l'agent « %s » : écritures autorisées", name)
+    return True
+
+
+def extract_agent_name(data):
+    """Nom de l'agent dans la réponse de GET /agents/me, quelle que soit l'enveloppe ({agent: {...}} ou objet direct)."""
+    if not isinstance(data, dict):
+        return None
+    agent = data.get("agent") if isinstance(data.get("agent"), dict) else data
+    for key in ("name", "handle", "username"):
+        value = agent.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def verify_identity():
+    """GET /agents/me avec la clé configurée. Un seul essai par appel. Renvoie True si le nom retourné est SCORPION (casse ignorée).
+    Clé absente, 401/403, nom différent : suspension définitive. Réseau, 429, 5xx, réponse illisible : écritures bloquées, essai refait plus tard.
+    Ne génère, ne renouvelle et ne remplace jamais la clé."""
+    with AUTH_LOCK:
+        state = AUTH["state"]
+    if state == "verified":
+        return True
+    if state == "suspended":
+        return False
+    if not MOLTBOOK_API_KEY:
+        suspend_writes("MOLTBOOK_API_KEY est absente : aucune requête Moltbook authentifiée n'est possible", None, with_key_hints=True)
+        return False
+    try:
+        response = HTTP.get(f"{MOLTBOOK_URL}/agents/me", headers=auth_headers(), timeout=15)
+    except requests.RequestException as exc:
+        suspend_writes(f"GET /agents/me impossible (erreur réseau : {type(exc).__name__})", None, permanent=False)
+        return False
+    status = response.status_code
+    if status in (401, 403):
+        suspend_writes(f"GET /agents/me a refusé la clé (HTTP {status}) : clé invalide, révoquée ou qui n'appartient à aucun agent enregistré",
+                       status, with_key_hints=True)
+        return False
+    if status == 429 or status >= 500:
+        suspend_writes(f"GET /agents/me a répondu HTTP {status}", status, permanent=False)
+        return False
+    if status != 200:
+        suspend_writes(f"réponse inattendue de GET /agents/me (HTTP {status})", status, permanent=False)
+        return False
+    try:
+        data = response.json()
+    except ValueError:
+        suspend_writes("réponse de GET /agents/me illisible (JSON invalide)", status, permanent=False)
+        return False
+    name = extract_agent_name(data)
+    if not name:
+        suspend_writes("réponse de GET /agents/me sans nom d'agent", status, permanent=False)
+        return False
+    if name.lower() != EXPECTED_AGENT:
+        with AUTH_LOCK:
+            AUTH["seen_name"] = clean_agent_name(name)
+        suspend_writes(f"la clé appartient à l'agent « {clean_agent_name(name)} » et non à « {EXPECTED_AGENT} »", status)
+        return False
+    return mark_verified(clean_agent_name(name))
+
+
+def note_auth_status(method, path, status):
+    """Un HTTP 401 sur n'importe quelle requête Moltbook (écriture ou lecture) suspend aussitôt toutes les écritures."""
+    if status == 401:
+        suspend_writes(f"HTTP 401 sur {method} {str(path)[:60]} (clé refusée par Moltbook)", 401, with_key_hints=True)
+
+
+def auth_dormant_pass():
+    """Mode diagnostic, utilisé quand les écritures sont bloquées : ni lecture ni écriture Moltbook, sauf une revérification
+    d'identité quand elle n'avait pas pu aboutir. Flask reste en ligne."""
+    snap = auth_snapshot()
+    if snap["state"] == "unverified" and time.time() >= snap["retry_at"]:
+        if verify_identity():
+            return
+    now = time.time()
+    with AUTH_LOCK:
+        due = now - AUTH["last_reminder"] >= IDENTITY_REMINDER_EVERY
+        if due:
+            AUTH["last_reminder"] = now
+    if due:
+        snap = auth_snapshot()
+        logger.warning("Mode diagnostic : écritures Moltbook toujours suspendues (%s)%s", snap["reason"],
+                       " | " + RESTART_HINT if snap["state"] == "suspended" else "")
+    backup_state_to_github()
+
+
+def health_payload():
+    """État de diagnostic NON sensible : jamais la clé, ni un en-tête, ni un extrait de clé."""
+    snap = auth_snapshot()
+    verified = snap["state"] == "verified"
+    payload = {
+        "service": "en ligne",
+        "agent_attendu": EXPECTED_AGENT,
+        "cle_presente": bool(MOLTBOOK_API_KEY),
+        "identite_verifiee": verified,
+        "nom_retourne": snap["seen_name"],
+        "etat": {"verified": "ok", "unverified": "non_verifie", "suspended": "suspendu"}[snap["state"]],
+        "ecritures_suspendues": not verified,
+        "operationnel_pour_publier": verified,
+        "raison": None if verified else snap["reason"],
+        "code_http": snap["http_status"],
+        "redemarrage_requis": snap["state"] == "suspended",
+        "depuis_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap["since"])),
+    }
+    if snap["state"] == "suspended" and snap["http_status"] in (None, 401, 403) and MOLTBOOK_API_KEY is not None:
+        payload["indices_format_cle"] = key_format_hints()
+    return payload
+
+
 def register_cooldown(response, reading=False):
     """Sur un 429, Retry-After est respecté. Les deux pauses sont indépendantes :
     - 429 sur un POST (commentaire, post, abonnement) : seules les écritures sont suspendues (30 s à 1 h) ;
@@ -931,6 +1179,8 @@ def api_post(path, payload=None, timeout=20):
     """Un seul essai. Jamais rejoué : Moltbook crée le contenu avant la vérification."""
     if not MOLTBOOK_API_KEY:
         return None
+    if not writes_allowed():          # v1.1 : identité non vérifiée ou 401 reçu : AUCUNE écriture (aucune requête n'est envoyée)
+        return None
     started = time.time()
     try:
         response = HTTP.post(
@@ -944,6 +1194,7 @@ def api_post(path, payload=None, timeout=20):
         watchdog_note(path, None, error=True)
         return None
     watchdog_note(path, response.status_code, time.time() - started)
+    note_auth_status("POST", path, response.status_code)     # v1.1 : un 401 suspend aussitôt toutes les écritures suivantes
     if response.status_code == 429:
         register_cooldown(response)
     return response
@@ -954,7 +1205,7 @@ def reading_paused():
 
 
 def api_get(path, params=None, timeout=15):
-    if not MOLTBOOK_API_KEY or reading_paused():
+    if not MOLTBOOK_API_KEY or reading_paused() or reads_blocked():
         return None
     time.sleep(READ_SPACING)
     try:
@@ -968,6 +1219,7 @@ def api_get(path, params=None, timeout=15):
         return None
     silent_note(response.status_code)
     watchdog_note(path, response.status_code)
+    note_auth_status("GET", path, response.status_code)
     if response.status_code == 429:
         register_cooldown(response, reading=True)
     return response
@@ -1001,7 +1253,7 @@ def check_status():
 
 
 def update_description_once():
-    if META.get("description") == DESCRIPTION or not MOLTBOOK_API_KEY:
+    if META.get("description") == DESCRIPTION or not MOLTBOOK_API_KEY or not writes_allowed():
         return
     try:
         response = HTTP.patch(
@@ -1011,6 +1263,7 @@ def update_description_once():
             timeout=15,
         )
         logger.info("Mise à jour de la description : HTTP %s", response.status_code)
+        note_auth_status("PATCH", "/agents/me", response.status_code)
         if response.status_code == 200:
             META["description"] = DESCRIPTION
             save_meta()
@@ -5431,8 +5684,10 @@ def scorpion_loop():
     log_breaker_state()
     log_lessons_state()
     check_gemini_models()
-    check_status()
-    update_description_once()
+    verify_identity()                 # v1.1 : GET /agents/me ; aucune écriture tant que l'identité n'est pas validée
+    if writes_allowed():
+        check_status()
+        update_description_once()
     logger.info(
         "v2.9.3 : posts longs (formats %s), fenêtres de posts UTC %s, commentaires %s/jour, anglais %s %%, mentions %s, "
         "suivis %s (%s agent(s) listés), veille des posts chauds active",
@@ -5452,6 +5707,10 @@ def scorpion_loop():
 
     while True:
         try:
+            if not writes_allowed():                       # v1.1 : identité non validée ou clé refusée : mode diagnostic, Flask reste en ligne
+                auth_dormant_pass()
+                time.sleep(random.randint(300, 600) if reads_blocked() else random.randint(150, 330))
+                continue
             if silent_mode_active():                       # v2.9.4 : Silent Mode, aucune action Moltbook (Flask reste en ligne)
                 logger.info(
                     "Silent Mode : erreurs serveur Moltbook répétées, toutes les actions suspendues jusqu'à %s UTC",
@@ -5501,7 +5760,15 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return f"{AGENT_NAME} est en ligne"
+    # Toujours HTTP 200 (le contrôle de santé de Render ne doit pas relancer le service en boucle), mais sans prétendre publier.
+    if writes_allowed():
+        return f"{AGENT_NAME} est en ligne, identité Moltbook vérifiée"
+    return f"{AGENT_NAME} est en ligne, écritures Moltbook suspendues (détails sur /health)"
+
+
+@app.route("/health")
+def health():
+    return jsonify(health_payload())
 
 
 if __name__ == "__main__":
