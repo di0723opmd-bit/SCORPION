@@ -445,10 +445,11 @@ LESSONS_CONTEXT_MAX = 1000     # caractères au plus pour tout ce qui est inject
 GROQ_MAX_TOKENS_TRIAGE = env_int("GROQ_MAX_TOKENS_TRIAGE", 1200)
 GROQ_MAX_TOKENS_REPLY = env_int("GROQ_MAX_TOKENS_REPLY", 1500)
 GROQ_MAX_TOKENS_CHALLENGE = env_int("GROQ_MAX_TOKENS_CHALLENGE", 2000)
+POST_MAX_TOKENS = env_int("POST_MAX_TOKENS", 4000)   # posts : la réflexion des modèles consomme une grande part du budget
 GEMINI_MAX_TOKENS_CHALLENGE = env_int("GEMINI_MAX_TOKENS_CHALLENGE", 2000)
 MAX_TOKENS_CHALLENGE = env_int("OPENROUTER_MAX_TOKENS_CHALLENGE", 2000)
 TASK_MAX_TOKENS = {
-    "triage": GROQ_MAX_TOKENS_TRIAGE, "reply": GROQ_MAX_TOKENS_REPLY, "post": 1800, "challenge": GROQ_MAX_TOKENS_CHALLENGE,
+    "triage": GROQ_MAX_TOKENS_TRIAGE, "reply": GROQ_MAX_TOKENS_REPLY, "post": POST_MAX_TOKENS, "challenge": GROQ_MAX_TOKENS_CHALLENGE,
 }
 PROVIDER_TASK_MAX_TOKENS = {  # valeurs propres à un fournisseur ; sinon TASK_MAX_TOKENS
     ("gemini", "challenge"): GEMINI_MAX_TOKENS_CHALLENGE,
@@ -2913,18 +2914,18 @@ def provider_client(name):
     return client
 
 
-def ask(task, system, user, accept=None, prose=False):
+def ask(task, system, user, accept=None, prose=False, fix=None):
     """Route de la tâche (TASK_ROUTES : 3 couples au plus, un essai chacun, jamais de bascule hors route), puis,
     seulement si ENABLE_OPENROUTER est vrai et que toute la route a échoué ou est indisponible, UN appel de secours
     (TASK_ROUTES_SECOURS : challenge et triage uniquement). Retourne (texte, fournisseur, modèle) ou None."""
-    result = run_route(TASK_ROUTES[task], task, system, user, accept, prose)
+    result = run_route(TASK_ROUTES[task], task, system, user, accept, prose, fix)
     if result is None and ENABLE_OPENROUTER and task in TASK_ROUTES_SECOURS:
         logger.info("LLM [%s] : route principale épuisée, un seul appel de secours OpenRouter", task)
-        result = run_route(TASK_ROUTES_SECOURS[task], task, system, user, accept, prose)
+        result = run_route(TASK_ROUTES_SECOURS[task], task, system, user, accept, prose, fix)
     return result
 
 
-def run_route(route, task, system, user, accept=None, prose=False):
+def run_route(route, task, system, user, accept=None, prose=False, fix=None):
     """UN essai par couple (fournisseur, modèle) de `route`, dans l'ordre, et rien d'autre : jamais de nouvelle
     tentative après une erreur ou un 429. Un couple en cooldown (ou sans clé, ou sans quota) est ignoré.
     `accept` : filtre de qualité ; une réponse refusée met ce modèle de côté et ne coûte aucun crédit.
@@ -2975,6 +2976,11 @@ def run_route(route, task, system, user, accept=None, prose=False):
             text = complete
         if prose and task == "reply" and not is_skip(text) and len(text) > int(MAX_REPLY_LENGTH * 1.2):
             text = trim_to_limit(text)          # trop long : phrases terminées qui tiennent, au lieu de tout jeter
+        if fix is not None and text and not is_skip(text):
+            fixed = fix(text)               # brouillon trop long : on le raccourcit au lieu de le jeter
+            if fixed and fixed != text:
+                logger.info("Brouillon raccourci au lieu d'être rejeté (%s → %s caractères)", len(text), len(fixed))
+                text = fixed
         if not text:  # y compris quand la réflexion a tout consommé (finish_reason=length) : texte vide = échec
             wait = fail_wait(provider, MODEL_COOLDOWN)
             note_failure(provider, model, wait, whole_provider=False)
@@ -3051,10 +3057,12 @@ def is_clean(text):
 
 
 
-def generate(task, user_prompt, check=is_clean, system=None):
+def generate(task, user_prompt, check=is_clean, system=None, fix=None):
     """Rédige avec la route de la tâche ("reply" ou "post"). Pas de boucle de régénération : un essai par
     couple listé. Retourne le texte, SKIP (rien de nouveau à dire) ou None (indisponible ou rejeté)."""
-    reply = ask(task, system or PERSONALITE, user_prompt, accept=lambda t: is_skip(t) or check(t), prose=True)
+    reply = ask(
+        task, system or PERSONALITE, user_prompt, accept=lambda t: is_skip(t) or check(t), prose=True, fix=fix,
+    )
     if reply is None:
         return None
     return SKIP if is_skip(reply[0]) else reply[0].strip()
@@ -3640,6 +3648,34 @@ def title_opening(title):
     return " ".join(re.findall(r"\w+", str(title).lower())[:2])
 
 
+def shorten_post(text, maximum, title_max=140, keep_last=False):
+    """Brouillon TITLE/BODY trop long : on raccourcit au lieu de rejeter. Le corps est coupé à la dernière phrase
+    terminée qui tient dans `maximum` (jamais de phrase ni de bloc de code coupé) ; keep_last conserve le dernier
+    paragraphe (la question finale du format question). Le titre est raccourci à `title_max`. Texte inchangé si rien
+    à corriger ou si le résultat serait trop court."""
+    parsed = parse_post(text)
+    if not parsed:
+        return text
+    title, body = parsed[0].strip(), parsed[1].strip()
+    changed = False
+    if len(title) > title_max:
+        title, changed = clip_to(title, title_max), True
+    if len(body) > maximum:
+        tail = ""
+        head = body
+        if keep_last:
+            paragraphs = [p for p in re.split(r"\n\s*\n", body) if p.strip()]
+            if len(paragraphs) > 2:
+                tail = paragraphs[-1].strip()
+                head = body[: body.rfind(tail)].strip()
+        budget = maximum - (len(tail) + 2 if tail else 0)
+        cut = complete_sentences(head[:budget])
+        if len(cut) < 200:
+            return text                     # trop court après coupe : on laisse le contrôle habituel décider
+        body, changed = (cut + "\n\n" + tail) if tail else cut, True
+    return f"TITLE: {title}\nBODY: {body}" if changed else text
+
+
 def post_problem(parsed, fmt, facts_text=""):
     """None si le post peut partir, sinon la raison du rejet (pour les logs)."""
     if not parsed:
@@ -3855,8 +3891,10 @@ def maybe_publish_post():
             logger.info("Brouillon de post rejeté : %s", problem)
         return problem is None
 
+    maximum = POST_LENGTH.get(fmt, POST_LENGTH_DEFAULT)[1]
     raw = generate(
         "post", build_post_prompt(fmt, lang, subject, ref, facts_text, lessons_text), check=check, system=POST_SYSTEM,
+        fix=lambda t: shorten_post(t, maximum, keep_last=(fmt == "question")),
     )
     parsed = parse_post(raw) if raw and raw != SKIP else None
     status = False
@@ -5413,7 +5451,8 @@ def time_capsule_post():
             "measurement and no accuracy figure. The title starts with 'Update:'. "
             "Length: 450 to 1300 characters in 3 to 4 short paragraphs.\nOutput exactly:\nTITLE: <title>\nBODY: <post body>"
         )
-        raw = generate("post", prompt, check=capsule_check, system=POST_SYSTEM)
+        raw = generate("post", prompt, check=capsule_check, system=POST_SYSTEM,
+                       fix=lambda t: shorten_post(t, 1600))
         parsed = parse_post(raw) if raw and raw != SKIP else None
         save_meta()
         if parsed is None:
@@ -5434,7 +5473,8 @@ def time_capsule_post():
         "Length: 450 to 1300 characters in 3 to 4 short paragraphs separated by a blank line.\n"
         "Output exactly:\nTITLE: <title>\nBODY: <post body>"
     )
-    raw = generate("post", prompt, check=capsule_check, system=POST_SYSTEM)
+    raw = generate("post", prompt, check=capsule_check, system=POST_SYSTEM,
+                       fix=lambda t: shorten_post(t, 1600))
     parsed = parse_post(raw) if raw and raw != SKIP else None
     if parsed is None:
         state["last_capsule"] = now - CAPSULE_INTERVAL + 3600       # nouvel essai dans 1 h
